@@ -2,6 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-11
+
+### Changed
+
+- README 只保留面向用户的文档，维护者说明移到 `CONTRIBUTING.md`
+- 修复 README 中重复的代码块围栏
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

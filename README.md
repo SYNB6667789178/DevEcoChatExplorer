@@ -50,8 +50,6 @@
 git clone https://github.com/SYNB6667789178/DevEcoChatExplorer.git
 cd DevEcoChatExplorer
 
-```powershell
-
 # 列出所有工作区和会话
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-DevEcoChat.ps1 -List
 

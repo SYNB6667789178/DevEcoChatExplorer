@@ -24,7 +24,7 @@ if ($Version -notmatch '^\d+\.\d+\.\d+([\-+][0-9A-Za-z.\-]+)?$') {
     throw "Invalid version: $Version"
 }
 
-$packageName = "DevEcoChatExporter-v$Version"
+$packageName = "DevEcoChatExplorer-v$Version"
 $distDir = Join-Path $root "dist"
 $zipPath = Join-Path $distDir "$packageName.zip"
 $hashPath = Join-Path $distDir "$packageName.zip.sha256"

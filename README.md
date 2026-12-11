@@ -1,8 +1,10 @@
-# DevEco Chat Exporter
+# DevEcoChatExplorer
 
-把 **DevEco Code（DevEco Studio 插件版）** 的聊天记录导出为 Markdown。
+这个项目可以帮助你从 DevEcoCode 中导出指定工作区的对话记录，变成 Markdown 文件（包括思考链、工具调用等）。
 
-> English: A Windows PowerShell + Python tool that exports DevEco Code chat history to Markdown, including tool calls, reasoning and context-compaction markers. It reads a temporary copy of the SQLite database and never modifies the original.
+> English: This project can help you export the conversation records of a specified workspace from DevEcoCode into Markdown files, including reasoning, tool calls, and more.
+
+**工具名：** DevEco Chat Exporter
 
 ![Platform](https://img.shields.io/badge/platform-Windows-blue)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE)
@@ -34,7 +36,7 @@
 
 ### 方式一：下载发行版（推荐）
 
-1. 打开仓库的 **Releases** 页面，下载 `DevEcoChatExporter-v*.zip`。
+1. 打开仓库的 **Releases** 页面，下载 `DevEcoChatExplorer-v*.zip`。
 2. 解压到任意目录（路径尽量不要包含特殊字符）。
 3. 双击 `Export-DevEcoChat.cmd`。
 4. 选择 `1` 列出工作区和会话，或选择 `2` 输入工作区路径导出。
@@ -45,11 +47,8 @@
 ### 方式二：从源码运行
 
 ```powershell
-git clone https://github.com/<your-name>/deveco-chat-exporter.git
-cd deveco-chat-exporter
-```
-
-> 把 `<your-name>` 替换成你的 GitHub 用户名；如果你改了仓库名，也要同步替换 `deveco-chat-exporter`。
+git clone https://github.com/SYNB6667789178/DevEcoChatExplorer.git
+cd DevEcoChatExplorer
 
 ```powershell
 
@@ -226,14 +225,14 @@ chcp 65001
 输出：
 
 ```text
-dist\DevEcoChatExporter-v1.0.0.zip
-dist\DevEcoChatExporter-v1.0.0.zip.sha256
+dist\DevEcoChatExplorer-v1.0.0.zip
+dist\DevEcoChatExplorer-v1.0.0.zip.sha256
 ```
 
 首次上传到 GitHub：
 
 ```powershell
-git remote add origin https://github.com/<your-name>/deveco-chat-exporter.git
+git remote add origin https://github.com/SYNB6667789178/DevEcoChatExplorer.git
 git push -u origin main
 git push origin v1.0.0
 ```

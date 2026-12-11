@@ -58,7 +58,7 @@
 
 .NOTES
     Version: 1.0.0
-    Repository: https://github.com/your-name/deveco-chat-exporter
+    Repository: https://github.com/SYNB6667789178/DevEcoChatExplorer
 #>
 
 [CmdletBinding()]

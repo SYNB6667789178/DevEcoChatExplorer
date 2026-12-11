@@ -8,8 +8,9 @@
     默认会：
       1. 扫描 %LOCALAPPDATA%\Huawei\DevEcoStudio*\deveco-code\v1\data 下的 *.db；
       2. 选择最近修改的数据库；
-      3. 复制 db + wal + shm 到临时目录后只读分析（不碰原库）；
-      4. 按工作区筛选会话，导出为 .md。
+      3. 用 SQLite backup API 在临时目录创建一致性快照（不修改原库）；
+      4. 校验快照完整性；
+      5. 按工作区筛选会话，流式导出为 .md。
 
 .PARAMETER Workspace
     要导出的工作区目录，例如 D:\MyApplication11。不填则配合 -List 只列出。
@@ -36,13 +37,24 @@
     不导出思考过程。
 
 .PARAMETER MaxToolOutput
-    单个工具输出最多保留多少字符，默认 4000。
+    单个工具输出最多保留多少字符，默认 4000；0 表示不截断。
+
+.PARAMETER MaxText
+    单条用户/助手正文最多保留多少字符，默认 0（不截断）。
+
+.PARAMETER MaxReasoning
+    单条思考过程最多保留多少字符，默认 0（不截断）。
+
+.PARAMETER Redact
+    启用常见令牌/密钥模式脱敏（GitHub token、API key、Bearer、私钥等）。
+    脱敏不能保证覆盖所有敏感信息，导出文件仍应按机密数据处理。
 
 .PARAMETER NoCopy
-    直接读取指定 DbPath，不复制。仅在 DbPath 已经是一个安全副本时使用。
+    不创建一致性快照，直接读取指定 DbPath。仅在 DbPath 已经是安全副本时使用；
+    DevEco 正在写入时可能读到不一致的数据。
 
 .PARAMETER KeepTemp
-    保留临时目录，便于排查。
+    保留临时目录，便于排查。目录内包含完整聊天数据库，请勿上传或分享。
 
 .EXAMPLE
     .\Export-DevEcoChat.ps1 -List
@@ -57,7 +69,7 @@
     .\Export-DevEcoChat.ps1 -All -OutDir "D:\Backup\DevEcoChat"
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Repository: https://github.com/SYNB6667789178/DevEcoChatExplorer
 #>
 
@@ -72,6 +84,9 @@ param(
     [switch]$NoTools,
     [switch]$NoReasoning,
     [int]$MaxToolOutput = 4000,
+    [int]$MaxText = 0,
+    [int]$MaxReasoning = 0,
+    [switch]$Redact,
     [switch]$NoCopy,
     [switch]$KeepTemp
 )
@@ -90,6 +105,7 @@ try {
 } catch { }
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Step([string]$Text) {
     Write-Host "[*] $Text" -ForegroundColor Cyan
@@ -165,48 +181,130 @@ if ($DbPath -and (Test-Path -LiteralPath $DbPath)) {
     Write-Step "使用最近修改的数据库：$db"
 }
 
-# 检查 Python
-$pyExe = $null
-$pyPrefixArgs = @()
-if (Get-Command python -ErrorAction SilentlyContinue) {
-    $pyExe = "python"
-} elseif (Get-Command py -ErrorAction SilentlyContinue) {
-    $pyExe = "py"
-    $pyPrefixArgs = @("-3")
-} else {
-    throw "需要 Python 3 来读取 SQLite。请安装 Python 并确保 python 或 py 在 PATH 中。"
+# 检查 Python：优先 py -3，排除 Microsoft Store 的 python.exe 存根
+function Find-Python3 {
+    $candidates = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object System.Collections.Generic.List[string]
+
+    $py = Get-Command py -ErrorAction SilentlyContinue
+    if ($py -and $py.Source) {
+        $candidates.Add([pscustomobject]@{ Exe = $py.Source; Prefix = @("-3"); Label = "py -3" })
+    }
+
+    foreach ($cmd in @(Get-Command python -All -ErrorAction SilentlyContinue)) {
+        if (-not $cmd.Source) { continue }
+        if ($cmd.Source -match '\\WindowsApps\\') { continue }
+        $candidates.Add([pscustomobject]@{ Exe = $cmd.Source; Prefix = @(); Label = $cmd.Source })
+    }
+
+    $python3 = Get-Command python3 -ErrorAction SilentlyContinue
+    if ($python3 -and $python3.Source -and $python3.Source -notmatch '\\WindowsApps\\') {
+        $candidates.Add([pscustomobject]@{ Exe = $python3.Source; Prefix = @(); Label = $python3.Source })
+    }
+
+    foreach ($candidate in $candidates) {
+        try {
+            $argList = @($candidate.Prefix) + @("-c", "import sys; print('%d.%d' % sys.version_info[:2])")
+            $out = & $candidate.Exe @argList 2>$null
+            $exit = $LASTEXITCODE
+            $version = ($out | Select-Object -Last 1)
+            if ($null -ne $version) { $version = $version.Trim() }
+            $seen.Add("$($candidate.Label) -> $version") | Out-Null
+            if ($exit -eq 0 -and $version -match '^3\.(\d+)$' -and [int]$Matches[1] -ge 8) {
+                return [pscustomobject]@{
+                    Exe     = $candidate.Exe
+                    Prefix  = @($candidate.Prefix)
+                    Version = $version
+                    Label   = $candidate.Label
+                }
+            }
+        } catch { }
+    }
+
+    $detail = if ($seen.Count -gt 0) { "已尝试：`n  " + ($seen -join "`n  ") } else { "没有找到可用的 Python 3 命令。" }
+    throw "需要 Python 3.8 或更高版本来读取 SQLite。$detail`nWindows 自带的 python.exe 可能是 Microsoft Store 存根，请安装 Python 3，或确保 py -3 可用。"
 }
 
-# 准备临时目录并复制数据库
+$pyInfo = Find-Python3
+$pyExe = $pyInfo.Exe
+$pyPrefixArgs = @($pyInfo.Prefix)
+Write-Step "使用 Python $($pyInfo.Version)：$($pyInfo.Label)"
+
+# 准备临时目录并创建一致性快照
 $tempDir = Join-Path $env:TEMP ("deveco-export-" + [guid]::NewGuid().ToString("N"))
 $workDb = $db
 try {
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
     if (-not $NoCopy) {
-        $workDb = Join-Path $tempDir (Split-Path -Leaf $db)
+        $workDb = Join-Path $tempDir ("snapshot-" + (Split-Path -Leaf $db))
+        Write-Step "创建 SQLite 一致性快照（约 $([math]::Round((Get-Item -LiteralPath $db).Length / 1MB, 1)) MB）..."
 
-        Write-Step "复制数据库到临时目录（约 $([math]::Round((Get-Item -LiteralPath $db).Length / 1MB, 1)) MB）..."
-        $copied = $false
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-                Copy-Item -LiteralPath $db -Destination $workDb -Force
-                foreach ($suffix in @("-wal", "-shm")) {
-                    $src = $db + $suffix
-                    if (Test-Path -LiteralPath $src) {
-                        Copy-Item -LiteralPath $src -Destination ($workDb + $suffix) -Force
-                    }
-                }
-                $copied = $true
+        $snapshotPyPath = Join-Path $tempDir "snapshot_deveco.py"
+        $snapshotCode = @'
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+if os.path.exists(dst_path):
+    os.remove(dst_path)
+
+uri = Path(src_path).resolve().as_uri() + "?mode=ro"
+src = sqlite3.connect(uri, uri=True, timeout=15)
+src.execute("PRAGMA busy_timeout = 15000")
+dst = sqlite3.connect(dst_path, timeout=15)
+dst.execute("PRAGMA busy_timeout = 15000")
+try:
+    src.backup(dst)
+    dst.commit()
+    result = dst.execute("PRAGMA integrity_check").fetchone()
+    if not result or result[0] != "ok":
+        print("快照完整性检查失败：%s" % (result[0] if result else "unknown"), file=sys.stderr)
+        sys.exit(3)
+finally:
+    dst.close()
+    src.close()
+'@
+        [IO.File]::WriteAllText($snapshotPyPath, $snapshotCode, $utf8NoBom)
+
+        $snapshotArgs = @()
+        $snapshotArgs += $pyPrefixArgs
+        $snapshotArgs += @($snapshotPyPath, $db, $workDb)
+
+        $snapshotOk = $false
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if (Test-Path -LiteralPath $workDb) {
+                Remove-Item -LiteralPath $workDb -Force -ErrorAction SilentlyContinue
+            }
+            & $pyExe @snapshotArgs
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $workDb) -and ((Get-Item -LiteralPath $workDb).Length -gt 0)) {
+                $snapshotOk = $true
                 break
-            } catch {
-                if ($attempt -eq 3) { throw }
+            }
+            if ($attempt -lt 2) {
+                Write-Warn2 "一致性快照失败，重试..."
                 Start-Sleep -Milliseconds 800
             }
         }
-        if (-not $copied) { throw "复制数据库失败。" }
-        Write-Ok "副本已就绪：$workDb"
+
+        if ($snapshotOk) {
+            Write-Ok "一致性快照已就绪：$workDb"
+        } else {
+            Write-Warn2 "无法创建一致性快照，回退到文件复制；快照可能不一致。"
+            $workDb = Join-Path $tempDir (Split-Path -Leaf $db)
+            Copy-Item -LiteralPath $db -Destination $workDb -Force
+            foreach ($suffix in @("-wal", "-shm")) {
+                $src = $db + $suffix
+                if (Test-Path -LiteralPath $src) {
+                    Copy-Item -LiteralPath $src -Destination ($workDb + $suffix) -Force
+                }
+            }
+            Write-Warn2 "已回退到文件复制：$workDb"
+        }
     } else {
-        Write-Warn2 "已启用 -NoCopy，将直接读取：$workDb"
+        Write-Warn2 "已启用 -NoCopy，将直接读取源库：$workDb"
+        Write-Warn2 "DevEco 正在写入时可能读到不一致的数据。"
     }
 
     if (-not (Test-Path -LiteralPath $OutDir)) {
@@ -242,13 +340,34 @@ NO_TOOLS = sys.argv[6] == "1" if len(sys.argv) > 6 else False
 NO_REASONING = sys.argv[7] == "1" if len(sys.argv) > 7 else False
 MAX_TOOL_OUTPUT = int(sys.argv[8]) if len(sys.argv) > 8 else 4000
 LIST_ONLY = sys.argv[9] == "1" if len(sys.argv) > 9 else False
+MAX_TEXT = int(sys.argv[10]) if len(sys.argv) > 10 else 0
+MAX_REASONING = int(sys.argv[11]) if len(sys.argv) > 11 else 0
+REDACT = sys.argv[12] == "1" if len(sys.argv) > 12 else False
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+REDACT_PATTERNS = [
+    (re.compile(r"(?i)\bghp_[A-Za-z0-9]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"(?i)\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"(?i)\bsk-[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(password\s*[:=]\s*)([^\s\"']+)"), r"\1[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
+]
+
+def redact_text(s):
+    for pattern, replacement in REDACT_PATTERNS:
+        s = pattern.sub(replacement, s)
+    return s
 
 def clean_text(s):
     if not isinstance(s, str):
         return "" if s is None else str(s)
-    return ANSI_RE.sub("", s)
+    text = ANSI_RE.sub("", s)
+    if REDACT:
+        text = redact_text(text)
+    return text
 
 def ts(ms):
     try:
@@ -288,10 +407,17 @@ def fence(text, lang=""):
         marker += "`"
     return marker + lang + "\n" + text.rstrip() + "\n" + marker + "\n"
 
-def render_part(p, no_tools, no_reasoning, max_tool_output):
+KNOWN_IGNORED = {"step-start", "step-finish", "patch", "snapshot", "agent"}
+
+def truncate_text(text, limit):
+    if limit > 0 and len(text) > limit:
+        return text[:limit].rstrip() + "\n\n> …（已截断，原长 %d 字符）" % len(text)
+    return text
+
+def render_part(p, no_tools, no_reasoning, max_tool_output, max_text, max_reasoning, stats):
     t = p.get("type")
     if t == "text":
-        txt = clean_text(p.get("text") or "")
+        txt = truncate_text(clean_text(p.get("text") or ""), max_text)
         if not txt.strip():
             return ""
         return txt.rstrip() + "\n"
@@ -299,7 +425,7 @@ def render_part(p, no_tools, no_reasoning, max_tool_output):
     if t == "reasoning":
         if no_reasoning:
             return ""
-        txt = clean_text(p.get("text") or "")
+        txt = truncate_text(clean_text(p.get("text") or ""), max_reasoning)
         if not txt.strip():
             return ""
         return "<details><summary>💭 思考过程</summary>\n\n" + txt.rstrip() + "\n\n</details>\n"
@@ -325,6 +451,7 @@ def render_part(p, no_tools, no_reasoning, max_tool_output):
                 inp_text = json.dumps(inp, ensure_ascii=False, indent=2)
             except Exception:
                 inp_text = str(inp)
+            inp_text = clean_text(inp_text)
             parts.append("**输入**\n")
             parts.append(fence(inp_text, "json"))
             parts.append("")
@@ -353,12 +480,13 @@ def render_part(p, no_tools, no_reasoning, max_tool_output):
         url = p.get("url") or p.get("filename") or ""
         return "📎 文件：`%s`\n" % clean_text(url)
 
-    if t in ("step-start", "step-finish", "patch", "snapshot", "agent"):
+    if t in KNOWN_IGNORED:
         return ""
 
-    return ""
+    stats["unknown"][t] = stats["unknown"].get(t, 0) + 1
+    return "> ⚠️ 未识别的内容类型：`%s`（part id: `%s`，原始内容未渲染）\n" % (t, p.get("id") or "?")
 
-def export_session(con, s, out_dir, no_tools, no_reasoning, max_tool_output):
+def export_session(con, s, out_dir, no_tools, no_reasoning, max_tool_output, max_text, max_reasoning, redact_enabled):
     sid = s["id"]
     msgs = con.execute(
         "SELECT rowid, id, data, time_created FROM message WHERE session_id=? ORDER BY rowid",
@@ -371,67 +499,10 @@ def export_session(con, s, out_dir, no_tools, no_reasoning, max_tool_output):
     ).fetchall()
 
     by_msg = {}
-    for _, mid, pdata in parts:
-        by_msg.setdefault(mid, []).append(pdata)
+    for rowid, mid, pdata in parts:
+        by_msg.setdefault(mid, []).append((rowid, pdata))
 
-    lines = []
-    lines.append("# DevEco Code 对话导出\n")
-    lines.append("- 工作区：`%s`" % clean_text(s.get("directory") or ""))
-    lines.append("- 会话：%s" % clean_text(s.get("title") or "(无标题)"))
-    lines.append("- 会话 ID：`%s`" % sid)
-    lines.append("- 时间范围：%s ~ %s" % (ts(s.get("time_created") or 0), ts(s.get("time_updated") or 0)))
-    lines.append("- 消息数：%d" % len(msgs))
-    lines.append("- 导出时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    lines.append("")
-    lines.append("---")
-    lines.append("")
-
-    exported = 0
-    for idx, (_, mid, mdata, mtc) in enumerate(msgs, 1):
-        d = load_json(mdata)
-        role = d.get("role") or "?"
-        role_cn = {"user": "用户", "assistant": "助手"}.get(role, role)
-        mode = d.get("mode")
-        suffix = ""
-        if mode == "compaction":
-            suffix += " · 上下文压缩"
-        if role == "assistant" and d.get("summary") is True:
-            suffix += " · 总结"
-        if d.get("error"):
-            suffix += " · 错误"
-
-        lines.append("## %d. %s · %s%s" % (idx, role_cn, ts(mtc), suffix))
-        lines.append("")
-
-        err = d.get("error")
-        if isinstance(err, dict):
-            err_name = clean_text(err.get("name") or "Error")
-            err_data = err.get("data")
-            err_msg = ""
-            if isinstance(err_data, dict):
-                err_msg = clean_text(err_data.get("message") or "")
-            elif err_data:
-                err_msg = clean_text(err_data)
-            lines.append("> ⚠️ 错误：`%s` %s" % (err_name, err_msg))
-            lines.append("")
-
-        wrote = False
-        for pdata in by_msg.get(mid, []):
-            p = load_json(pdata)
-            block = render_part(p, no_tools, no_reasoning, max_tool_output)
-            if block:
-                lines.append(block)
-                lines.append("")
-                wrote = True
-
-        if not wrote:
-            lines.append("> （此消息没有可显示的文本内容）")
-            lines.append("")
-
-        lines.append("---")
-        lines.append("")
-        exported += 1
-
+    stats = {"unknown": {}, "orphans": 0}
     safe_title = safe_name(s.get("title") or "untitled")
     date_part = ts(s.get("time_created") or 0)[:10] or "unknown-date"
     base = "%s_%s_%s" % (date_part, safe_title, sid[:12])
@@ -441,10 +512,90 @@ def export_session(con, s, out_dir, no_tools, no_reasoning, max_tool_output):
         path = os.path.join(out_dir, "%s_%d.md" % (base, n))
         n += 1
 
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines))
+    exported = 0
+    total_chars = 0
+    used_mids = set()
 
-    return path, len(msgs)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# DevEco Code 对话导出\n\n")
+        f.write("- 工作区：`%s`\n" % clean_text(s.get("directory") or ""))
+        f.write("- 会话：%s\n" % clean_text(s.get("title") or "(无标题)"))
+        f.write("- 会话 ID：`%s`\n" % sid)
+        f.write("- 时间范围：%s ~ %s\n" % (ts(s.get("time_created") or 0), ts(s.get("time_updated") or 0)))
+        f.write("- 消息数：%d\n" % len(msgs))
+        f.write("- 导出时间：%s\n\n" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        if redact_enabled:
+            f.write("> 已启用脱敏：仅替换常见令牌/密钥模式，不能保证完全清除敏感信息。\n\n")
+        f.write("---\n\n")
+
+        for idx, (_, mid, mdata, mtc) in enumerate(msgs, 1):
+            used_mids.add(mid)
+            d = load_json(mdata)
+            role = d.get("role") or "?"
+            role_cn = {"user": "用户", "assistant": "助手"}.get(role, role)
+            mode = d.get("mode")
+            suffix = ""
+            if mode == "compaction":
+                suffix += " · 上下文压缩"
+            if role == "assistant" and d.get("summary") is True:
+                suffix += " · 总结"
+            if d.get("error"):
+                suffix += " · 错误"
+
+            f.write("## %d. %s · %s%s\n\n" % (idx, role_cn, ts(mtc), suffix))
+
+            err = d.get("error")
+            if isinstance(err, dict):
+                err_name = clean_text(err.get("name") or "Error")
+                err_data = err.get("data")
+                err_msg = ""
+                if isinstance(err_data, dict):
+                    err_msg = clean_text(err_data.get("message") or "")
+                elif err_data:
+                    err_msg = clean_text(err_data)
+                f.write("> ⚠️ 错误：`%s` %s\n\n" % (err_name, err_msg))
+
+            wrote = False
+            for _, pdata in by_msg.get(mid, []):
+                p = load_json(pdata)
+                block = render_part(p, no_tools, no_reasoning, max_tool_output, max_text, max_reasoning, stats)
+                if block:
+                    f.write(block)
+                    if not block.endswith("\n\n"):
+                        f.write("\n")
+                    total_chars += len(block)
+                    wrote = True
+
+            if not wrote:
+                f.write("> （此消息没有可显示的文本内容）\n\n")
+
+            f.write("---\n\n")
+            exported += 1
+
+        orphan_parts = []
+        for mid, items in by_msg.items():
+            if mid in used_mids:
+                continue
+            for rowid, pdata in items:
+                p = load_json(pdata)
+                block = render_part(p, no_tools, no_reasoning, max_tool_output, max_text, max_reasoning, stats)
+                if block:
+                    orphan_parts.append((rowid, mid, p, block))
+        orphan_parts.sort(key=lambda item: item[0])
+        stats["orphans"] = len(orphan_parts)
+
+        if orphan_parts:
+            f.write("## 孤立内容（未关联到消息）\n\n")
+            f.write("> 这些 part 的 message_id 不在当前会话的 message 表中，可能是压缩或删除后的残留。共 %d 条。\n\n" % stats["orphans"])
+            for rowid, mid, p, block in orphan_parts:
+                f.write("### part #%d · message `%s` · type `%s`\n\n" % (rowid, mid, p.get("type") or "?"))
+                f.write(block)
+                if not block.endswith("\n\n"):
+                    f.write("\n")
+                total_chars += len(block)
+            f.write("---\n\n")
+
+    return path, len(msgs), stats, total_chars
 
 def main():
     con = sqlite3.connect(DB)
@@ -517,11 +668,37 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print("=== 开始导出 %d 个会话 -> %s ===" % (len(selected), OUT_DIR))
     total_msgs = 0
+    total_chars = 0
+    unknown = {}
+    orphans = 0
     for s in selected:
-        path, n = export_session(con, s, OUT_DIR, NO_TOOLS, NO_REASONING, MAX_TOOL_OUTPUT)
+        path, n, stats, chars = export_session(
+            con, s, OUT_DIR, NO_TOOLS, NO_REASONING, MAX_TOOL_OUTPUT,
+            MAX_TEXT, MAX_REASONING, REDACT,
+        )
         total_msgs += n
-        print("[OK] %s  (%d 条消息) -> %s" % (s.get("title") or "(无标题)", n, path))
+        total_chars += chars
+        orphans += stats["orphans"]
+        for key, value in stats["unknown"].items():
+            unknown[key] = unknown.get(key, 0) + value
+
+        print("[OK] %s  (%d 条消息, %.1f KB) -> %s" % (
+            s.get("title") or "(无标题)", n, chars / 1024.0, path,
+        ))
+        if stats["unknown"]:
+            detail = ", ".join("%s x%d" % (key, value) for key, value in sorted(stats["unknown"].items(), key=lambda item: str(item[0])))
+            print("[!] 未识别 part 类型：%s" % detail)
+        if stats["orphans"]:
+            print("[!] 孤立 part：%d 条，已附在文件末尾" % stats["orphans"])
+
     print("=== 完成：%d 个会话，%d 条消息 ===" % (len(selected), total_msgs))
+    if unknown:
+        detail = ", ".join("%s x%d" % (key, value) for key, value in sorted(unknown.items(), key=lambda item: str(item[0])))
+        print("[!] 汇总：未识别 part 类型：%s" % detail)
+    if orphans:
+        print("[!] 汇总：孤立 part %d 条" % orphans)
+    if total_chars > 20000000:
+        print("[!] 导出内容约 %.1f MB，打开可能较慢；可使用 -NoTools -NoReasoning 或 -MaxText 精简。" % (total_chars / 1024.0 / 1024.0))
     return 0
 
 if __name__ == "__main__":
@@ -537,13 +714,13 @@ if __name__ == "__main__":
 '@
 
     $pyPath = Join-Path $tempDir "export_deveco.py"
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($pyPath, $pyCode, $utf8NoBom)
 
     $listFlag = if ($List) { "1" } else { "0" }
     $allFlag = if ($All) { "1" } else { "0" }
     $noToolsFlag = if ($NoTools) { "1" } else { "0" }
     $noReasoningFlag = if ($NoReasoning) { "1" } else { "0" }
+    $redactFlag = if ($Redact) { "1" } else { "0" }
 
     $workspaceArg = if ($Workspace) { $Workspace } else { "-" }
     $sessionArg = if ($SessionId) { $SessionId } else { "-" }
@@ -560,7 +737,10 @@ if __name__ == "__main__":
         $noToolsFlag,
         $noReasoningFlag,
         [string]$MaxToolOutput,
-        $listFlag
+        $listFlag,
+        [string]$MaxText,
+        [string]$MaxReasoning,
+        $redactFlag
     )
 
     Write-Step "开始读取：$workDb"
@@ -577,9 +757,14 @@ if __name__ == "__main__":
 } finally {
     if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
         if ($KeepTemp) {
-            Write-Warn2 "临时目录已保留：$tempDir"
+            Write-Warn2 "临时目录已保留（含完整聊天数据库，请勿上传或分享）：$tempDir"
         } else {
-            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Warn2 "临时目录删除失败，仍包含完整聊天数据库：$tempDir"
+                Write-Warn2 "请手动删除该目录，或使用磁盘清理工具。"
+            }
         }
     }
 }

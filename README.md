@@ -87,8 +87,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-DevEcoChat.ps1 -Wor
 | `-NoTools` | 不导出工具调用详情 |
 | `-NoReasoning` | 不导出思考过程 |
 | `-MaxToolOutput <n>` | 单个工具输出最多保留的字符数，默认 `4000`；`0` 表示不截断 |
-| `-NoCopy` | 直接读取指定数据库，不复制；仅当 `-DbPath` 已经是安全副本时使用 |
-| `-KeepTemp` | 保留临时目录，便于排查问题 |
+| `-MaxText <n>` | 单条用户/助手正文最多保留的字符数，默认 `0`（不截断） |
+| `-MaxReasoning <n>` | 单条思考过程最多保留的字符数，默认 `0`（不截断） |
+| `-Redact` | 可选脱敏：替换常见令牌、密钥、密码和私钥模式；默认关闭 |
+| `-NoCopy` | 不创建一致性快照，直接读取指定数据库；仅当 `-DbPath` 已经是安全副本时使用 |
+| `-KeepTemp` | 保留临时目录，便于排查问题；目录内含完整聊天数据库，请勿分享 |
 
 ### 常用示例
 
@@ -110,6 +113,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-DevEcoChat.ps1 -Wor
 
 # 工具输出最多保留 1000 字符
 .\Export-DevEcoChat.ps1 -Workspace "D:\MyApplication11" -MaxToolOutput 1000
+
+# 正文和思考过程各保留 2000 字符，降低大文件体积
+.\Export-DevEcoChat.ps1 -Workspace "D:\MyApplication11" -MaxText 2000 -MaxReasoning 2000
+
+# 导出前尽量替换常见令牌/密钥（不能保证完全清除）
+.\Export-DevEcoChat.ps1 -Workspace "D:\MyApplication11" -Redact
 ```
 
 ## 输出说明
@@ -135,15 +144,17 @@ Markdown 内容包含：
 - 文件引用
 - 上下文压缩点标记
 - 错误信息
+- 未识别 part 类型的占位提示
+- 未关联到消息的孤立内容（附在文件末尾）
 
 ## 工作原理
 
 1. 扫描 `%LOCALAPPDATA%\Huawei\DevEcoStudio*\deveco-code\v1\data`（以及 `%APPDATA%` 下的对应目录）中的 `*.db`。
 2. 选择最近修改的 `deveco-stable.db`，或使用 `-DbPath` 指定的数据库。
-3. 把 `db`、`db-wal`、`db-shm` 复制到 `%TEMP%\deveco-export-*`。
-4. 用 Python 标准库 `sqlite3` 只读查询 `session`、`message`、`part` 表。
-5. 按工作区/会话筛选，渲染为 Markdown。
-6. 删除临时目录（使用 `-KeepTemp` 时保留）。
+3. 用 SQLite `backup` API 在 `%TEMP%\deveco-export-*` 创建一致性快照，并执行 `integrity_check`。
+4. 快照失败时重试；仍失败则回退到文件复制，并明确警告快照可能不一致。
+5. 用 Python 标准库 `sqlite3` 只读查询 `session`、`message`、`part` 表，流式写入 Markdown。
+6. 删除临时目录；删除失败时会打印残留路径并提醒手动清理（使用 `-KeepTemp` 时保留）。
 
 整个过程不访问网络，不上传任何数据，不修改 DevEco 的原数据库。
 
@@ -158,6 +169,8 @@ Markdown 内容包含：
 - 可能出现的令牌、密钥或个人信息
 
 **不要把 `exports\`、`*.db` 或导出的 `.md` 提交到公开仓库。** 本项目的 `.gitignore` 已经排除了默认导出目录和常见数据库文件，但仍建议上传前用 `git status` 检查一遍。
+
+可以加 `-Redact` 替换常见的 GitHub token、API key、AWS key、Bearer token、`password=...` 和私钥块。脱敏只是降低风险，**不能保证覆盖所有敏感信息**，导出文件仍应按机密数据处理。
 
 ## 常见问题
 
@@ -179,14 +192,16 @@ Markdown 内容包含：
 .\Export-DevEcoChat.ps1 -DbPath "C:\Users\<你>\AppData\Local\Huawei\DevEcoStudio6.0\deveco-code\v1\data\deveco-stable.db" -Workspace "D:\MyApplication11"
 ```
 
-### 提示需要 Python 3
+### 提示需要 Python 3.8 或更高版本
 
-安装 Python 3，并确保下面任一命令可用：
+安装 Python 3.8+，并确保下面任一命令可用：
 
 ```powershell
 python --version
 py -3 --version
 ```
+
+脚本会优先使用 `py -3`，并跳过 `WindowsApps` 下的 Microsoft Store `python.exe` 存根。如果只装了 Store 版 Python，建议从 [python.org](https://www.python.org/downloads/) 安装正式版并勾选「Add python.exe to PATH」。
 
 ### 中文乱码
 
@@ -204,9 +219,11 @@ chcp 65001
 .\Export-DevEcoChat.ps1 -Workspace "D:\MyApplication11" -NoTools -NoReasoning -MaxToolOutput 1000
 ```
 
+如果正文或思考过程本身很长，再加 `-MaxText`、`-MaxReasoning` 限制单条长度。导出结束后会打印每个会话的文件大小；内容超过约 20 MB 时会提示精简。
+
 ### 数据库被 DevEco 占用
 
-默认会复制副本再读取，一般不受影响。如果复制失败，请关闭 DevEco Studio 后重试，或先把数据库复制到其他目录再用 `-DbPath` 读取。
+默认会用 SQLite `backup` API 创建一致性快照，一般不受影响。如果快照失败会重试并回退到文件复制，同时打印警告；仍失败时请关闭 DevEco Studio 后重试，或先把数据库复制到其他目录再用 `-DbPath` 读取。
 
 ### `-List` 没有任何输出
 

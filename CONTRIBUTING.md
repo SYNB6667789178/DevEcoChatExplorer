@@ -39,14 +39,14 @@ cmd /c "echo 9 | .\Export-DevEcoChat.cmd"
 ## 打包
 
 ```powershell
-.\scripts\build-release.ps1 -Version 1.0.0
+.\scripts\build-release.ps1 -Version 1.1.0
 ```
 
 输出：
 
 ```text
-dist\DevEcoChatExplorer-v1.0.0.zip
-dist\DevEcoChatExplorer-v1.0.0.zip.sha256
+dist\DevEcoChatExplorer-v1.1.0.zip
+dist\DevEcoChatExplorer-v1.1.0.zip.sha256
 ```
 
 ## 发布
@@ -74,3 +74,6 @@ git push origin v1.0.1
 - 确认 `.cmd` 使用 UTF-8 无 BOM、CRLF 换行
 - 确认 `.ps1` 使用 UTF-8 BOM、CRLF 换行
 - 运行一次 `-List` 和一个最小会话导出
+- 用一个临时 SQLite 库验证这些分支：未知 part 类型、孤儿 part、`-Redact`、`-MaxText`、`-MaxReasoning`
+
+临时库至少需要 `session`、`message`、`part` 三张表；可以复制真实库后删改数据，或在 `%TEMP%` 下用 Python 脚本构造。验证时使用 `-DbPath <临时库> -NoCopy -All`，避免误读实时数据库。

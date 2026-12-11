@@ -214,54 +214,6 @@ chcp 65001
 
 确认数据库不是空库，并检查是否使用了 `-Workspace`、`-SessionId` 或 `-All`；`-List` 只在没有其他筛选参数时列出全部会话。
 
-## 开发与发布
-
-生成发行包：
-
-```powershell
-.\scripts\build-release.ps1 -Version 1.0.0
-```
-
-输出：
-
-```text
-dist\DevEcoChatExplorer-v1.0.0.zip
-dist\DevEcoChatExplorer-v1.0.0.zip.sha256
-```
-
-首次上传到 GitHub：
-
-```powershell
-git remote add origin https://github.com/SYNB6667789178/DevEcoChatExplorer.git
-git push -u origin main
-git push origin v1.0.0
-```
-
-之后发布新版本：
-
-```powershell
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-推送标签后，GitHub Actions 会自动构建 zip 并创建 Release。工作流文件见 `.github/workflows/release.yml`。
-
-## 目录结构
-
-```text
-.
-├─ Export-DevEcoChat.ps1        # 导出器（真正干活的脚本）
-├─ Export-DevEcoChat.cmd        # 双击启动器
-├─ scripts/
-│  └─ build-release.ps1         # 本地打包脚本
-├─ .github/workflows/release.yml
-├─ VERSION
-├─ CHANGELOG.md
-├─ SECURITY.md
-├─ README.md
-└─ LICENSE
-```
-
 ## License
 
 [MIT](LICENSE)
